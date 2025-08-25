@@ -8,17 +8,16 @@
 import SwiftUI
 
 struct ContentView: View {
-    var body: some View {
-        VStack {
-            Image(systemName: "globe")
-                .imageScale(.large)
-                .foregroundStyle(.tint)
-            Text("Hello, world!")
-        }
-        .padding()
-    }
-}
+    private let homeURL = FileManager.default.homeDirectoryForCurrentUser
 
-#Preview {
-    ContentView()
+    var body: some View {
+        HStack(spacing: 0) {
+            DirectoryPaneView(initialURL: homeURL)
+                .frame(minWidth: 480)
+            Divider()
+            DirectoryPaneView(initialURL: homeURL)
+                .frame(minWidth: 480)
+        }
+        .ignoresSafeArea(.all, edges: .bottom)
+    }
 }

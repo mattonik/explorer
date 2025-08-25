@@ -8,60 +8,183 @@
 import SwiftUI
 import AppKit
 
+private enum SortKey: String, CaseIterable, Identifiable {
+    case nameAsc = "Name ↑"
+    case nameDesc = "Name ↓"
+    case modifiedDesc = "Modified ↓"
+    var id: String { rawValue }
+}
+
 struct DirectoryPaneView: View {
+    // State
     @State private var currentURL: URL
     @State private var items: [DirectoryItem] = []
-    @State private var pathField: String = ""
+    @State private var pathField: String
     @State private var errorText: String?
+
+    // Selection
+    @State private var selection = Set<DirectoryItem.ID>()
+
+    // Roots
+    @State private var roots: [URL] = []
+
+    // UX controls
+    @State private var query = ""
+    @State private var sortKey: SortKey = .nameAsc
+    @State private var foldersFirst: Bool = true
+
     private let reader = DirectoryReader()
 
     init(initialURL: URL) {
         _currentURL = State(initialValue: initialURL)
-        _pathField = State(initialValue: initialURL.path)
+        _pathField  = State(initialValue: initialURL.path)
     }
+
+    // MARK: - Derived data
+
+    private var filteredSortedItems: [DirectoryItem] {
+        var list = items
+
+        if !query.isEmpty {
+            let q = query.lowercased()
+            list = list.filter { $0.name.lowercased().contains(q) }
+        }
+
+        // Folders first if toggled
+        if foldersFirst {
+            list.sort { (a, b) -> Bool in
+                if a.isDirectory != b.isDirectory { return a.isDirectory && !b.isDirectory }
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            }
+        }
+
+        // Then apply chosen sort
+        switch sortKey {
+        case .nameAsc:
+            list.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        case .nameDesc:
+            list.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedDescending }
+        case .modifiedDesc:
+            list.sort { (lhs, rhs) in
+                switch (lhs.modified, rhs.modified) {
+                case (nil, nil): return lhs.name < rhs.name
+                case (nil, _):   return false
+                case (_, nil):   return true
+                case let (l?, r?): return l > r
+                }
+            }
+        }
+
+        return list
+    }
+
+    private var statusText: String {
+        let total = items.count
+        let selected = selection.count
+        if total == 0 { return "No items" }
+        if selected == 0 { return "\(total) item\(total == 1 ? "" : "s")" }
+        return "\(total) items • \(selected) selected"
+    }
+
+    // MARK: - Body
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top bar: path field + buttons
+            // Toolbar
             HStack(spacing: 8) {
-                TextField("Path", text: $pathField, onCommit: { navigateToPathField() })
+                // Path
+                TextField("Path", text: $pathField, onCommit: navigateFromField)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12, weight: .regular, design: .monospaced))
+                    .disabled(roots.isEmpty)
 
-                Button("Go") { navigateToPathField() }
-                Button("Up") { goUp() }
-                Button("Choose…") { chooseFolder() }
+                Button("Go", action: navigateFromField).disabled(roots.isEmpty)
+                Button("Up", action: goUp).disabled(roots.isEmpty)
+
+                Divider().frame(height: 18)
+
+                // Search
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                    TextField("Search", text: $query)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minWidth: 140)
+                }
+
+                // Sort + options
+                Picker("Sort", selection: $sortKey) {
+                    ForEach(SortKey.allCases) { key in
+                        Text(key.rawValue).tag(key)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                Toggle("Folders first", isOn: $foldersFirst)
+                    .toggleStyle(.switch)
+
+                Spacer()
+
+                // Roots menu
+                Menu("Roots") {
+                    if roots.isEmpty {
+                        Button("Add Home…") { promptForAccess(defaultURL: FileManager.default.homeDirectoryForCurrentUser) }
+                    } else {
+                        ForEach(roots, id: \.self) { root in
+                            Button(root.path) { jump(to: root) }
+                        }
+                        Divider()
+                        Button("Add Another…") { promptForAccess(defaultURL: currentURL) }
+                        Button("Manage Roots…") { showManageRoots() }
+                    }
+                }
+                .menuStyle(.borderlessButton)
             }
             .padding(8)
 
             Divider()
 
-            // Table of items
-            Table(items) {
-                TableColumn("Name", value: \.name) { item in
-                    HStack(spacing: 6) {
-                        Image(systemName: item.isDirectory ? "folder" : "doc.text")
+            // Table (selection-bound for native highlight)
+            Table(filteredSortedItems, selection: $selection) {
+                TableColumn("Name") { item in
+                    HStack(spacing: 8) {
+                        FileIconView(url: item.url, isDirectory: item.isDirectory)
+                            .frame(width: 18, height: 18)
                         Text(item.name)
                             .font(.system(size: 13))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
-                        if item.isDirectory {
-                            navigate(to: item.url)
-                        } else {
-                            // later: QuickLook or open in Finder
+                        if item.isDirectory { attemptNavigate(to: item.url) }
+                    }
+                    .contextMenu {
+                        Button("Reveal in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([item.url])
+                        }
+                        Button("Copy Path") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(item.url.path, forType: .string)
                         }
                     }
                 }
+                .width(min: 240)
+
                 TableColumn("Modified") { item in
-                    Text(item.modified.map { RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date()) } ?? "—")
-                        .foregroundColor(.secondary)
+                    Text(item.modified.map {
+                        RelativeDateTimeFormatter().localizedString(for: $0, relativeTo: Date())
+                    } ?? "—")
+                    .foregroundColor(.secondary)
                 }
+                .width(min: 120, ideal: 160)
+
                 TableColumn("Kind") { item in
-                    Text(item.isDirectory ? "Folder" : "File")
+                    Text(item.isDirectory ? "Folder" : (item.contentType?.localizedDescription ?? "File"))
                         .foregroundColor(.secondary)
                 }
+                .width(min: 120, ideal: 160)
             }
+            .environment(\.defaultMinListRowHeight, 24)
             .overlay(alignment: .bottomLeading) {
                 if let errorText {
                     Text(errorText)
@@ -70,46 +193,171 @@ struct DirectoryPaneView: View {
                         .padding(6)
                 }
             }
+
+            Divider()
+
+            // Status bar
+            HStack {
+                Text(statusText)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text(currentURL.path)
+                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+                    .help(currentURL.path)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(.bar)
         }
-        .onAppear { refresh() }
+        .onAppear {
+            roots = BookmarkStore.shared.all()
+            if roots.isEmpty {
+                DispatchQueue.main.async {
+                    promptForAccess(defaultURL: FileManager.default.homeDirectoryForCurrentUser, forceFocus: true)
+                }
+            } else {
+                if !isInsideAnyRoot(currentURL) {
+                    currentURL = roots[0]
+                    pathField = currentURL.path
+                }
+                refresh()
+            }
+        }
     }
 
     // MARK: - Navigation
 
     private func refresh() {
         errorText = nil
+        guard !roots.isEmpty else {
+            items = []; errorText = "Select a root folder to browse."; return
+        }
+        if !isInsideAnyRoot(currentURL) {
+            if let nearest = roots.first { currentURL = nearest; pathField = nearest.path }
+        }
         do {
             items = try reader.list(url: currentURL)
             pathField = currentURL.path
+            selection.removeAll()
         } catch {
-            errorText = "Cannot open: \(currentURL.path)"
-            items.removeAll()
+            items = []
+            errorText = "Cannot open: \(currentURL.path)\n\(error.localizedDescription)"
         }
     }
 
-    private func navigate(to url: URL) {
-        currentURL = url
-        refresh()
+    private func isInsideAnyRoot(_ url: URL) -> Bool {
+        let candidate = url.standardizedFileURL.path
+        return roots.contains { root in
+            let base = root.standardizedFileURL.path
+            return candidate.hasPrefix(base.hasSuffix("/") ? base : base + "/") || candidate == base
+        }
     }
 
-    private func navigateToPathField() {
-        let candidate = URL(fileURLWithPath: pathField)
-        navigate(to: candidate)
+    private func attemptNavigate(to url: URL) {
+        if isInsideAnyRoot(url) {
+            currentURL = url
+            refresh()
+        } else {
+            promptForAccess(defaultURL: url)
+        }
+    }
+
+    private func navigateFromField() {
+        attemptNavigate(to: URL(fileURLWithPath: pathField))
     }
 
     private func goUp() {
-        guard let parent = currentURL.deletingLastPathComponentIfNeeded() else { return }
-        navigate(to: parent)
+        attemptNavigate(to: currentURL.deletingLastPathComponent())
     }
 
-    private func chooseFolder() {
+    private func jump(to root: URL) {
+        currentURL = root
+        pathField = root.path
+        refresh()
+    }
+
+    // MARK: - Permissions prompt (focused/on top)
+
+    private func promptForAccess(defaultURL: URL, forceFocus: Bool = false) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.directoryURL = currentURL
-        if panel.runModal() == .OK, let url = panel.url {
-            navigate(to: url)
+        panel.directoryURL = defaultURL.isFileURL
+            ? (defaultURL.hasDirectoryPath ? defaultURL : defaultURL.deletingLastPathComponent())
+            : FileManager.default.homeDirectoryForCurrentUser
+        panel.message = "Allow access to this folder so the app can browse it."
+        panel.prompt  = "Allow Access"
+
+        func accept(_ url: URL) {
+            _ = url.startAccessingSecurityScopedResource()
+            BookmarkStore.shared.add(url)
+            roots = BookmarkStore.shared.all()
+            currentURL = url
+            pathField = url.path
+            refresh()
+        }
+
+        if let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isKeyWindow }) {
+            if forceFocus { NSApp.activate(ignoringOtherApps: true) }
+            panel.beginSheetModal(for: window) { response in
+                if response == .OK, let url = panel.url { accept(url) }
+            }
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+            if panel.runModal() == .OK, let url = panel.url { accept(url) }
+        }
+    }
+
+    // MARK: - Manage roots (simple)
+
+    private func showManageRoots() {
+        let alert = NSAlert()
+        alert.messageText = "Saved Roots"
+        alert.informativeText = roots.isEmpty ? "No saved roots." :
+            roots.map { "• \($0.path)" }.joined(separator: "\n")
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Clear All")
+        NSApp.activate(ignoringOtherApps: true)
+        let resp = alert.runModal()
+        if resp == .alertSecondButtonReturn {
+            BookmarkStore.shared.clearAll()
+            roots = []
+            items = []
+            selection.removeAll()
+            errorText = "Select a root folder to browse."
+        }
+    }
+}
+
+// MARK: - System File Icon View
+
+private struct FileIconView: View {
+    let url: URL
+    let isDirectory: Bool
+
+    var body: some View {
+        if let icon = systemIcon(for: url, isDirectory: isDirectory) {
+            Image(nsImage: icon)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+        } else {
+            Image(systemName: isDirectory ? "folder" : "doc.text")
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+        }
+    }
+
+    private func systemIcon(for url: URL, isDirectory: Bool) -> NSImage? {
+        let ws = NSWorkspace.shared
+        if isDirectory {
+            return ws.icon(forFile: url.path)
+        } else {
+            return ws.icon(forFile: url.path)
         }
     }
 }
