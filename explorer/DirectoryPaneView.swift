@@ -21,6 +21,52 @@ private func realUserHomeURL() -> URL {
     return FileManager.default.homeDirectoryForCurrentUser
 }
 
+
+// MARK: - Directory Watcher (GCD)
+private final class DirectoryWatcher {
+    private var fileDescriptor: CInt = -1
+    private var source: DispatchSourceFileSystemObject?
+    private var debounceWork: DispatchWorkItem?
+
+    init() {}
+
+    func start(url: URL, debounceMillis: Int = 250, onChange: @escaping () -> Void) {
+        stop()
+        // Open directory "for events only" so we don't need read permission
+        fileDescriptor = open(url.path, O_EVTONLY)
+        guard fileDescriptor >= 0 else { return }
+
+        let mask: DispatchSource.FileSystemEvent = [.write, .delete, .rename, .attrib, .extend]
+        let queue = DispatchQueue.global(qos: .utility)
+        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fileDescriptor,
+                                                            eventMask: mask,
+                                                            queue: queue)
+        source = src
+
+        src.setEventHandler { [weak self] in
+            guard let self else { return }
+            // Coalesce bursts of events (e.g., copy in progress)
+            self.debounceWork?.cancel()
+            let work = DispatchWorkItem { DispatchQueue.main.async { onChange() } }
+            self.debounceWork = work
+            queue.asyncAfter(deadline: .now() + .milliseconds(debounceMillis), execute: work)
+        }
+        src.setCancelHandler { [weak self] in
+            if let fd = self?.fileDescriptor, fd >= 0 { close(fd) }
+            self?.fileDescriptor = -1
+        }
+        src.resume()
+    }
+
+    func stop() {
+        debounceWork?.cancel(); debounceWork = nil
+        source?.cancel(); source = nil
+        if fileDescriptor >= 0 { close(fileDescriptor); fileDescriptor = -1 }
+    }
+
+    deinit { stop() }
+}
+
 private enum SortKey: String, CaseIterable, Identifiable {
     case nameAsc = "Name ↑"
     case nameDesc = "Name ↓"
@@ -45,6 +91,9 @@ struct DirectoryPaneView: View {
     @State private var query = ""
     @State private var sortKey: SortKey = .nameAsc
     @State private var foldersFirst: Bool = true
+
+    @State private var watcher = DirectoryWatcher()
+    @State private var watchingPath: String? = nil
 
     private let reader = DirectoryReader()
 
@@ -295,9 +344,22 @@ struct DirectoryPaneView: View {
             items = try reader.list(url: currentURL)
             pathField = currentURL.path
             selection.removeAll()
+            ensureWatcher(for: currentURL)
         } catch {
             items = []
             errorText = "Cannot open: \(currentURL.path)\n\(error.localizedDescription)"
+            ensureWatcher(for: currentURL)
+        }
+    }
+
+    private func ensureWatcher(for url: URL) {
+        let path = url.standardizedFileURL.path
+        if watchingPath != path {
+            watchingPath = path
+            watcher.start(url: url) {
+                // Refresh the listing on changes (runs on main via watcher)
+                refresh()
+            }
         }
     }
 
