@@ -10,15 +10,15 @@
 				<key>location-parameters</key>
 				<dict>
 					<key>EndingColumnNumber</key>
-					<string>33</string>
+					<string>0</string>
 					<key>EndingLineNumber</key>
-					<string>296</string>
+					<string>430</string>
 					<key>StartingColumnNumber</key>
-					<string>33</string>
+					<string>0</string>
 					<key>StartingLineNumber</key>
-					<string>296</string>
+					<string>430</string>
 					<key>Timestamp</key>
-					<string>777760722.5792871</string>
+					<string>777813806.814615</string>
 				</dict>
 				<key>rebasable-url</key>
 				<dict>
@@ -36,14 +36,11 @@
 				<key>focused</key>
 				<string></string>
 				<key>leading</key>
-				<string>        func accept(_ url: URL) {
-            _ = url.startAccessingSecurityScopedResource()
-            BookmarkStore.shared.</string>
-				<key>trailing</key>
-				<string>add(url)
-            roots = BookmarkStore.shared.all()
-            currentURL = url
+				<string>    }
+}
 </string>
+				<key>trailing</key>
+				<string></string>
 			</dict>
 			<key>title</key>
 			<string>Error: Value of type 'BookmarkStore' has no member 'add'</string>

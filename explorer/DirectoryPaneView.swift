@@ -7,6 +7,26 @@
 
 import SwiftUI
 import AppKit
+import Darwin
+
+@MainActor
+private final class RootAccessCoordinator {
+    static let shared = RootAccessCoordinator()
+    var hasPromptedOnce: Bool = false
+    var isPromptShowing: Bool = false
+}
+
+private extension Notification.Name {
+    static let initialRootSelected = Notification.Name("InitialRootSelected")
+}
+
+private func realUserHomeURL() -> URL {
+    if let pwd = getpwuid(getuid()), let dirPtr = pwd.pointee.pw_dir {
+        let path = String(cString: dirPtr)
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+}
 
 private enum SortKey: String, CaseIterable, Identifiable {
     case nameAsc = "Name ↑"
@@ -36,8 +56,15 @@ struct DirectoryPaneView: View {
     private let reader = DirectoryReader()
 
     init(initialURL: URL) {
-        _currentURL = State(initialValue: initialURL)
-        _pathField  = State(initialValue: initialURL.path)
+        let sandboxHome = FileManager.default.homeDirectoryForCurrentUser
+        let normalized: URL
+        if initialURL == sandboxHome && sandboxHome.path.contains("/Library/Containers/") {
+            normalized = realUserHomeURL()
+        } else {
+            normalized = initialURL
+        }
+        _currentURL = State(initialValue: normalized)
+        _pathField  = State(initialValue: normalized.path)
     }
 
     // MARK: - Derived data
@@ -110,7 +137,10 @@ struct DirectoryPaneView: View {
                         .textFieldStyle(.roundedBorder)
                         .frame(minWidth: 140)
                 }
-
+            }
+            .padding(8)
+            
+            HStack(spacing: 8) {
                 // Sort + options
                 Picker("Sort", selection: $sortKey) {
                     ForEach(SortKey.allCases) { key in
@@ -127,7 +157,7 @@ struct DirectoryPaneView: View {
                 // Roots menu
                 Menu("Roots") {
                     if roots.isEmpty {
-                        Button("Add Home…") { promptForAccess(defaultURL: FileManager.default.homeDirectoryForCurrentUser) }
+                        Button("Add Home…") { promptForAccess(defaultURL: realUserHomeURL()) }
                     } else {
                         ForEach(roots, id: \.self) { root in
                             Button(root.path) { jump(to: root) }
@@ -213,10 +243,32 @@ struct DirectoryPaneView: View {
             .background(.bar)
         }
         .onAppear {
+            // Listen for a root chosen in another pane and sync to it
+            NotificationCenter.default.addObserver(forName: .initialRootSelected, object: nil, queue: .main) { note in
+                guard let url = note.object as? URL else { return }
+                roots = BookmarkStore.shared.all()
+                currentURL = url
+                pathField = url.path
+                refresh()
+            }
+
             roots = BookmarkStore.shared.all()
+
             if roots.isEmpty {
-                DispatchQueue.main.async {
-                    promptForAccess(defaultURL: FileManager.default.homeDirectoryForCurrentUser, forceFocus: true)
+                currentURL = realUserHomeURL()
+                pathField = currentURL.path
+                // Only one pane should prompt; others will wait for the notification.
+                if !RootAccessCoordinator.shared.hasPromptedOnce && !RootAccessCoordinator.shared.isPromptShowing {
+                    RootAccessCoordinator.shared.isPromptShowing = true
+                    DispatchQueue.main.async {
+                        promptForAccess(
+                            defaultURL: realUserHomeURL(),
+                            forceFocus: true
+                        )
+                    }
+                } else {
+                    // Waiting for the first pane to pick a root; show a friendly status until then.
+                    errorText = "Select a root folder to browse."
                 }
             } else {
                 if !isInsideAnyRoot(currentURL) {
@@ -288,7 +340,7 @@ struct DirectoryPaneView: View {
         panel.allowsMultipleSelection = false
         panel.directoryURL = defaultURL.isFileURL
             ? (defaultURL.hasDirectoryPath ? defaultURL : defaultURL.deletingLastPathComponent())
-            : FileManager.default.homeDirectoryForCurrentUser
+            : realUserHomeURL()
         panel.message = "Allow access to this folder so the app can browse it."
         panel.prompt  = "Allow Access"
 
@@ -298,18 +350,24 @@ struct DirectoryPaneView: View {
             roots = BookmarkStore.shared.all()
             currentURL = url
             pathField = url.path
+            RootAccessCoordinator.shared.hasPromptedOnce = true
+            NotificationCenter.default.post(name: .initialRootSelected, object: url)
             refresh()
         }
 
         if let window = NSApp.keyWindow ?? NSApp.windows.first(where: { $0.isKeyWindow }) {
+            RootAccessCoordinator.shared.isPromptShowing = true
             if forceFocus { NSApp.activate(ignoringOtherApps: true) }
             panel.beginSheetModal(for: window) { response in
+                RootAccessCoordinator.shared.isPromptShowing = false
                 if response == .OK, let url = panel.url { accept(url) }
             }
         } else {
             NSApp.activate(ignoringOtherApps: true)
+            RootAccessCoordinator.shared.isPromptShowing = true
             panel.makeKeyAndOrderFront(nil)
             if panel.runModal() == .OK, let url = panel.url { accept(url) }
+            RootAccessCoordinator.shared.isPromptShowing = false
         }
     }
 
