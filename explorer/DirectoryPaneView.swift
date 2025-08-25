@@ -1,10 +1,3 @@
-//
-//  DirectoryPaneFiles.swift
-//  explorer
-//
-//  Created by Martin Puškáč on 24/08/2025.
-//
-
 import SwiftUI
 import AppKit
 import Darwin
@@ -77,27 +70,35 @@ struct DirectoryPaneView: View {
             list = list.filter { $0.name.lowercased().contains(q) }
         }
 
-        // Folders first if toggled
-        if foldersFirst {
-            list.sort { (a, b) -> Bool in
-                if a.isDirectory != b.isDirectory { return a.isDirectory && !b.isDirectory }
-                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        list.sort { (lhs, rhs) in
+            // Primary: Folders first (if enabled)
+            if foldersFirst {
+                if lhs.isDirectory != rhs.isDirectory {
+                    return lhs.isDirectory && !rhs.isDirectory
+                }
             }
-        }
 
-        // Then apply chosen sort
-        switch sortKey {
-        case .nameAsc:
-            list.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        case .nameDesc:
-            list.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedDescending }
-        case .modifiedDesc:
-            list.sort { (lhs, rhs) in
-                switch (lhs.modified, rhs.modified) {
-                case (nil, nil): return lhs.name < rhs.name
-                case (nil, _):   return false
-                case (_, nil):   return true
-                case let (l?, r?): return l > r
+            // Secondary: chosen sort key
+            switch sortKey {
+            case .nameAsc:
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            case .nameDesc:
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedDescending
+            case .modifiedDesc:
+                let l = lhs.modified
+                let r = rhs.modified
+                switch (l, r) {
+                case (nil, nil):
+                    // Tie-breaker by name
+                    return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+                case (nil, _):
+                    return false // nil (unknown) is older → goes after known dates
+                case (_, nil):
+                    return true
+                case let (l?, r?):
+                    if l != r { return l > r } // newest first
+                    // Tie-breaker by name
+                    return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
                 }
             }
         }
